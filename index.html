@@ -1,0 +1,122 @@
+<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>表單掃描器</title>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<style>
+:root{--bg:#fafafa;--fg:#222;--card:#fff;--bd:#ddd;--ac:#2563eb}
+@media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--card:#242424;--bd:#444;--ac:#4f8cff}}
+body{font:16px system-ui,sans-serif;margin:0;padding:12px;background:var(--bg);color:var(--fg)}
+button{font-size:17px;padding:12px;margin:6px 0;width:100%;border:0;border-radius:8px;background:var(--ac);color:#fff}
+canvas{max-width:100%;touch-action:none;border:1px solid var(--bd)}
+.f{display:flex;gap:8px;align-items:center;margin:6px 0;background:var(--card);padding:6px;border-radius:8px}
+.f b{width:64px}.f img{height:44px;max-width:40%;background:#fff;border:1px solid var(--bd)}
+.f input{flex:1;min-width:0;font-size:18px;padding:6px}.w input{border:2px solid #e11}
+</style></head><body>
+<h3>表單掃描器</h3>
+<p id="st">步驟 1：拍下整張表單，盡量平放、光線均勻</p>
+<input type="file" id="pick" accept="image/*" capture="environment" hidden>
+<button id="shot">拍照／選擇照片</button>
+<canvas id="cv" hidden></canvas>
+<button id="go" hidden>步驟 2：四個綠點拖到表單外框四角，然後按這裡辨識</button>
+<div id="out"></div>
+<button id="send" hidden>步驟 3：確認無誤，送出到網頁</button>
+<script>
+const $=id=>document.getElementById(id),st=t=>$('st').textContent=t;
+// ===== 校準區：座標以 713×545 的範例圖為準 [key,標籤,x,y,寬,高,型態,名單]；型態 v=直排中文 d=數字 r=旋轉的數字 =====
+const RW=713,RH=545,S=1.5,W=Math.round(RW*S),H=Math.round(RH*S);
+const FIELDS=[
+['name','求道人',340,118,58,185,'v'],['sex','性別'],
+['preachers','點傳師',405,118,52,185,'v','preachers'],
+['guarantor','保師',460,118,52,185,'v'],['introducer','引師',515,118,50,185,'v'],
+['age','年齡',290,125,48,70,'d'],['record','學歷',232,118,52,115,'v'],
+['money','功德費',232,395,52,85,'d'],['tel','電話',92,115,56,300,'r'],
+['address','地址',150,118,78,360,'v'],['temple','所屬佛堂',25,400,60,120,'v','temple']];
+const BOX={坤:[337,410,30,30],乾:[372,410,30,30],女:[337,470,30,30],童:[372,470,30,30]};
+// ===== 相機與四角對齊 =====
+const cv=$('cv'),cx=cv.getContext('2d'),base=document.createElement('canvas');
+let pts,drag=-1,sess,dict,lists={},tOrigin='*';
+$('shot').onclick=()=>$('pick').click();
+$('pick').onchange=async e=>{const f=e.target.files[0];if(!f)return;
+ const b=await createImageBitmap(f,{imageOrientation:'from-image'}),k=Math.min(1,2400/Math.max(b.width,b.height));
+ base.width=cv.width=Math.round(b.width*k);base.height=cv.height=Math.round(b.height*k);
+ base.getContext('2d').drawImage(b,0,0,base.width,base.height);
+ const w=base.width,h=base.height;pts=[[.04*w,.04*h],[.96*w,.04*h],[.96*w,.96*h],[.04*w,.96*h]];
+ cv.hidden=$('go').hidden=false;draw();st('步驟 2：把綠點拖到表單最外框的四個角');};
+function draw(){cx.drawImage(base,0,0);cx.strokeStyle='#0f0';cx.lineWidth=base.width/250;cx.beginPath();
+ pts.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.closePath();cx.stroke();
+ pts.forEach(p=>{cx.beginPath();cx.arc(p[0],p[1],base.width/45,0,7);cx.fillStyle='rgba(0,255,0,.45)';cx.fill()})}
+const pos=e=>{const r=cv.getBoundingClientRect(),k=cv.width/r.width;return[(e.clientX-r.left)*k,(e.clientY-r.top)*k]};
+cv.onpointerdown=e=>{const p=pos(e);let b=1e9;pts.forEach((q,i)=>{const d=Math.hypot(q[0]-p[0],q[1]-p[1]);if(d<b){b=d;drag=i}});cv.setPointerCapture(e.pointerId)};
+cv.onpointermove=e=>{if(drag>=0){pts[drag]=pos(e);draw()}};cv.onpointerup=()=>drag=-1;
+// ===== 透視校正 =====
+function homog(a,b){const A=[],B=[];for(let i=0;i<4;i++){const[u,v]=a[i],[x,y]=b[i];
+ A.push([u,v,1,0,0,0,-u*x,-v*x]);B.push(x);A.push([0,0,0,u,v,1,-u*y,-v*y]);B.push(y)}
+ for(let i=0;i<8;i++){let m=i;for(let r=i+1;r<8;r++)if(Math.abs(A[r][i])>Math.abs(A[m][i]))m=r;
+  [A[i],A[m]]=[A[m],A[i]];[B[i],B[m]]=[B[m],B[i]];
+  for(let r=0;r<8;r++)if(r!=i){const f=A[r][i]/A[i][i];for(let c=i;c<8;c++)A[r][c]-=f*A[i][c];B[r]-=f*B[i]}}
+ return B.map((v,i)=>v/A[i][i])}
+function warp(){const h=homog([[0,0],[W,0],[W,H],[0,H]],pts),s=base.getContext('2d').getImageData(0,0,base.width,base.height),o=new ImageData(W,H);
+ for(let v=0;v<H;v++)for(let u=0;u<W;u++){const d=h[6]*u+h[7]*v+1,x=Math.round((h[0]*u+h[1]*v+h[2])/d),y=Math.round((h[3]*u+h[4]*v+h[5])/d);
+  if(x<0||y<0||x>=s.width||y>=s.height)continue;const a=(y*s.width+x)*4,b=(v*W+u)*4;
+  o.data[b]=s.data[a];o.data[b+1]=s.data[a+1];o.data[b+2]=s.data[a+2];o.data[b+3]=255}
+ const c=document.createElement('canvas');c.width=W;c.height=H;c.getContext('2d').putImageData(o,0,0);return c}
+// ===== 紅字濾色、切字、排版 =====
+function ink(c,r){const[x,y,w,h]=r.map(v=>Math.round(v*S)),d=c.getContext('2d').getImageData(x,y,w,h).data,m=new Uint8Array(w*h);
+ for(let i=0;i<m.length;i++){const R=d[i*4],G=d[i*4+1],B=d[i*4+2];m[i]=R>110&&R>G*1.5&&R>B*1.4?1:0}return{m,w,h}}
+function sub(k,x0,y0,x1,y1){let a=x1,b=-1,c=y1,d=-1;
+ for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++)if(k.m[y*k.w+x]){if(x<a)a=x;if(x>b)b=x;if(y<c)c=y;if(y>d)d=y}
+ if(b<0)return null;const w=b-a+1,h=d-c+1,m=new Uint8Array(w*h);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++)m[y*w+x]=k.m[(c+y)*k.w+a+x];return{m,w,h}}
+function vblocks(k){const rows=[];for(let y=0;y<k.h;y++){let s=0;for(let x=0;x<k.w;x++)s+=k.m[y*k.w+x];rows.push(s)}
+ const gap=Math.max(3,Math.round(k.w*.1)),runs=[];let st0=-1,last=-1;
+ for(let y=0;y<k.h;y++)if(rows[y]>1){if(st0<0)st0=y;else if(y-last>gap){runs.push([st0,last]);st0=y}last=y}
+ if(st0>=0)runs.push([st0,last]);
+ return runs.filter(r=>r[1]-r[0]>6).map(r=>sub(k,0,r[0],k.w,r[1]+1)).filter(Boolean)}
+function rot(k,cw){const w=k.h,h=k.w,m=new Uint8Array(w*h);
+ for(let y=0;y<k.h;y++)for(let x=0;x<k.w;x++)if(k.m[y*k.w+x]){m[(cw?x:k.w-1-x)*w+(cw?k.h-1-y:y)]=1}return{m,w,h}}
+function tile(bs){const g=10,p=8,h=Math.max(...bs.map(b=>b.h))+2*p,w=bs.reduce((s,b)=>s+b.w+g,2*p-g),
+ c=document.createElement('canvas');c.width=w;c.height=h;const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,w,h);
+ const id=x.getImageData(0,0,w,h);let ox=p;
+ for(const b of bs){const oy=p+((h-2*p-b.h)>>1);
+  for(let y=0;y<b.h;y++)for(let xx=0;xx<b.w;xx++)if(b.m[y*b.w+xx]){const i=((oy+y)*w+ox+xx)*4;id.data[i]=id.data[i+1]=id.data[i+2]=0}
+  ox+=b.w+g}
+ x.putImageData(id,0,0);return c}
+// ===== 文字辨識（PP-OCRv5 單行辨識模型）=====
+async function load(){if(sess)return;ort.env.wasm.numThreads=1;
+ dict=await(await fetch('dict.json')).json();
+ sess=await ort.InferenceSession.create('PP-OCRv5_mobile_rec.onnx',{executionProviders:['wasm']})}
+async function rec(c){const w=Math.max(32,Math.min(1600,Math.round(48*c.width/c.height))),t=document.createElement('canvas');t.width=w;t.height=48;
+ const x=t.getContext('2d');x.drawImage(c,0,0,w,48);const d=x.getImageData(0,0,w,48).data,f=new Float32Array(3*48*w);
+ for(let i=0;i<48*w;i++)for(let k=0;k<3;k++)f[k*48*w+i]=(d[i*4+k]/255-.5)/.5;
+ const o=await sess.run({[sess.inputNames[0]]:new ort.Tensor('float32',f,[1,3,48,w])}),y=o[sess.outputNames[0]],T=y.dims[1],C=y.dims[2],a=y.data;
+ let s='',p=-1,cf=0,n=0;
+ for(let i=0;i<T;i++){let m=0,mv=-1;for(let k=0;k<C;k++){const v=a[i*C+k];if(v>mv){mv=v;m=k}}
+  if(m&&m!==p){s+=m<=dict.length?dict[m-1]:' ';cf+=mv;n++}p=m}
+ return{t:s.trim(),c:n?cf/n:0}}
+// ===== 名單比對、勾選框 =====
+function ed(a,b){const d=[...Array(b.length+1).keys()];for(let i=1;i<=a.length;i++){let p=d[0];d[0]=i;
+ for(let j=1;j<=b.length;j++){const t=d[j];d[j]=Math.min(d[j]+1,d[j-1]+1,p+(a[i-1]===b[j-1]?0:1));p=t}}return d[b.length]}
+function near(t,list){t=t.replace(/佛堂|佛院/g,'');let b=null,m=9;for(const s of list){const e=ed(t,s);if(e<m){m=e;b=s}}
+ return b&&m<=Math.floor(Math.max(t.length,1)/3)?b:null}
+function sex(c){let best='',bv=.03;for(const[k,r]of Object.entries(BOX)){const q=ink(c,r),v=q.m.reduce((s,a)=>s+a,0)/q.m.length;if(v>bv){bv=v;best=k}}return best}
+// ===== 主流程 =====
+$('go').onclick=async()=>{try{st('辨識中…第一次要下載模型，請稍候');await load();
+ const c=warp(),out=$('out');out.innerHTML='';
+ for(const[key,lab,x,y,w,h,type,list]of FIELDS){let val='',cf=1,im=null;
+  if(key==='sex')val=sex(c);else{
+   const k=ink(c,[x,y,w,h]);let cands=[];
+   if(type==='v')cands=[vblocks(k)];else{const b=sub(k,0,0,k.w,k.h);if(b)cands=type==='r'?[[rot(b,0)],[rot(b,1)]]:[[b]]}
+   let best={t:'',c:0};
+   for(const bs of cands){if(!bs.length)continue;const t=tile(bs),r=await rec(t);if(r.c>=best.c){best=r;im=t}}
+   val=best.t;cf=best.c;
+   if(type==='d'||type==='r'){val=val.replace(/[Oo〇]/g,'0').replace(/[lI|]/g,'1').replace(type==='d'?/\D/g:/[^\d-]/g,'')}
+   if(list&&lists[list]&&val){const n=near(val,lists[list]);if(n)val=n;else cf=0}}
+  const r=document.createElement('div');r.className='f'+(!val||cf<.8?' w':'');r.innerHTML='<b>'+lab+'</b>';
+  if(im){const i=new Image();i.src=im.toDataURL();r.append(i)}
+  const i=document.createElement('input');i.value=val;i.dataset.k=key;r.append(i);out.append(r)}
+ $('send').hidden=false;st('紅框＝信心低或空白，請對照小圖修正後再送出')}catch(e){st('發生錯誤：'+e.message)}};
+$('send').onclick=()=>{const v={};document.querySelectorAll('#out input').forEach(i=>v[i.dataset.k]=i.value.trim());
+ (window.opener||window).postMessage({type:'result',values:v},tOrigin);st('已送出，請回到原網頁檢查欄位')};
+addEventListener('message',e=>{if(e.data&&e.data.type==='lists'){lists=e.data;tOrigin=e.origin}});
+if(window.opener)opener.postMessage({type:'ready'},'*');
+</script></body></html>
